@@ -1,183 +1,199 @@
 package com.example.slimapp.data
 
-import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import org.json.JSONArray
 
 class LiveRepository(context: Context) {
 
     companion object {
-        const val GROUP_FAVORITES = "★ 我的收藏"
-        const val ASPECT_FILL = 0
-        const val ASPECT_FIT = 1
-        const val DEFAULT_USER_AGENT = "Lavf/58.76.100"
+        const val DEFAULT_USER_AGENT = "IPTVPlayer/1.0 (Android)"
+        const val ASPECT_ORIGINAL = 0
+        const val ASPECT_16_9 = 1
+        const val ASPECT_4_3 = 2
+        const val ASPECT_21_9 = 3
+        const val ASPECT_FILL = 4
+        const val GROUP_FAVORITES = "我的收藏"
 
-        private const val PREFS_NAME = "live_tv_prefs"
+        private const val PREFS_NAME = "slim_iptv_prefs"
         private const val KEY_LAST_CHANNEL_ID = "last_channel_id"
-        private const val KEY_ASPECT_MODE = "aspect_mode"
+        private const val KEY_PREV_CHANNEL_ID = "prev_channel_id"
+        private const val KEY_ASPECT_RATIO = "aspect_ratio_mode"
         private const val KEY_USER_AGENT = "user_agent"
-        private const val KEY_SUBSCRIPTION_URL = "subscription_url"
+        private const val KEY_SUB_URL = "subscription_url"
         private const val KEY_SOURCE_LABEL = "source_label"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val dbHelper = LiveDbHelper(context)
 
-    fun getLastChannelId(): Long = prefs.getLong(KEY_LAST_CHANNEL_ID, -1L)
-    fun saveLastChannelId(id: Long) = prefs.edit().putLong(KEY_LAST_CHANNEL_ID, id).apply()
+    fun getAllChannels(): List<ChannelItem> {
+        val db = dbHelper.readableDatabase
+        val cursor = db.rawQuery(
+            """
+            SELECT id, group_name, name, urls_joined, is_favorite, sort_order
+            FROM channels
+            ORDER BY is_favorite DESC, sort_order ASC, id ASC
+            """.trimIndent(),
+            null
+        )
+        val result = ArrayList<ChannelItem>()
+        cursor.use {
+            while (it.moveToNext()) {
+                val urls = it.getString(3).orEmpty()
+                    .split("\n")
+                    .map { u -> u.trim() }
+                    .filter { u -> u.isNotEmpty() }
+                if (urls.isNotEmpty()) {
+                    result.add(
+                        ChannelItem(
+                            id = it.getLong(0),
+                            group = it.getString(1).orEmpty().ifBlank { "默认分组" },
+                            name = it.getString(2).orEmpty(),
+                            urls = urls,
+                            isFavorite = it.getInt(4) == 1,
+                            sortOrder = it.getInt(5)
+                        )
+                    )
+                }
+            }
+        }
+        return result
+    }
 
-    fun getAspectRatioMode(): Int = prefs.getInt(KEY_ASPECT_MODE, ASPECT_FILL)
-    fun saveAspectRatioMode(mode: Int) = prefs.edit().putInt(KEY_ASPECT_MODE, mode).apply()
+    fun getGroups(): List<String> {
+        val all = getAllChannels()
+        if (all.isEmpty()) return emptyList()
 
-    fun getUserAgent(): String = prefs.getString(KEY_USER_AGENT, DEFAULT_USER_AGENT) ?: DEFAULT_USER_AGENT
-    fun saveUserAgent(ua: String) = prefs.edit().putString(KEY_USER_AGENT, ua).apply()
+        val orderedGroups = LinkedHashSet<String>()
+        if (all.any { it.isFavorite }) {
+            orderedGroups.add(GROUP_FAVORITES)
+        }
+        for (ch in all) {
+            orderedGroups.add(ch.group)
+        }
+        return orderedGroups.toList()
+    }
 
-    fun getSubscriptionUrl(): String = prefs.getString(KEY_SUBSCRIPTION_URL, "") ?: ""
+    fun getChannelsByGroup(groupName: String): List<ChannelItem> {
+        val all = getAllChannels()
+        val filtered = if (groupName == GROUP_FAVORITES) {
+            all.filter { it.isFavorite }
+        } else {
+            all.filter { it.group == groupName }
+        }
+        return filtered.sortedWith(
+            compareByDescending<ChannelItem> { it.isFavorite }
+                .thenBy { it.sortOrder }
+                .thenBy { it.id }
+        )
+    }
+
+    fun toggleFavorite(channelId: Long): Boolean {
+        val db = dbHelper.writableDatabase
+        val cursor = db.rawQuery("SELECT is_favorite FROM channels WHERE id = ?", arrayOf(channelId.toString()))
+        var nextFav = false
+        cursor.use {
+            if (it.moveToFirst()) {
+                nextFav = it.getInt(0) != 1
+            }
+        }
+        db.execSQL(
+            "UPDATE channels SET is_favorite = ? WHERE id = ?",
+            arrayOf(if (nextFav) 1 else 0, channelId)
+        )
+        return nextFav
+    }
 
     fun replaceChannelsPreservingFavorites(
-        newChannels: List<ChannelItem>,
+        parsed: List<ParsedChannel>,
         sourceLabel: String,
         subscriptionUrl: String?
     ) {
-        val db = dbHelper.writableDatabase
-        val existingFavNames = HashSet<String>()
-        db.rawQuery("SELECT name FROM channels WHERE is_favorite = 1", null).use { cursor ->
-            while (cursor.moveToNext()) {
-                existingFavNames.add(cursor.getString(0))
-            }
-        }
+        val oldFavNames = getAllChannels()
+            .filter { it.isFavorite }
+            .map { it.name }
+            .toSet()
 
+        val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
-            db.delete("channels", null, null)
-            newChannels.forEachIndexed { index, ch ->
-                val urlsJson = JSONArray().apply {
-                    ch.urls.forEach { put(it) }
-                }.toString()
-                val cv = ContentValues().apply {
-                    put("sort_order", index)
-                    put("group_name", ch.group)
-                    put("name", ch.name)
-                    put("urls_json", urlsJson)
-                    put("is_favorite", if (existingFavNames.contains(ch.name)) 1 else 0)
-                }
-                db.insert("channels", null, cv)
+            db.execSQL("DELETE FROM channels")
+            parsed.forEachIndexed { index, item ->
+                val isFav = if (oldFavNames.contains(item.name)) 1 else 0
+                val urlsJoined = item.urls.joinToString("\n")
+                db.execSQL(
+                    "INSERT INTO channels(group_name, name, urls_joined, is_favorite, sort_order) VALUES(?, ?, ?, ?, ?)",
+                    arrayOf(item.group, item.name, urlsJoined, isFav, index)
+                )
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
 
-        val editor = prefs.edit().putString(KEY_SOURCE_LABEL, sourceLabel)
-        if (!subscriptionUrl.isNullOrBlank()) {
-            editor.putString(KEY_SUBSCRIPTION_URL, subscriptionUrl)
-        }
-        editor.apply()
+        prefs.edit()
+            .putString(KEY_SOURCE_LABEL, sourceLabel)
+            .putString(KEY_SUB_URL, subscriptionUrl ?: "")
+            .apply()
     }
 
     fun clearAllSources() {
-        dbHelper.writableDatabase.delete("channels", null, null)
-        prefs.edit().remove(KEY_LAST_CHANNEL_ID).apply()
-    }
-
-    fun toggleFavorite(channelId: Long): Boolean {
         val db = dbHelper.writableDatabase
-        var currentFav = false
-        db.rawQuery("SELECT is_favorite FROM channels WHERE id = ?", arrayOf(channelId.toString())).use { c ->
-            if (c.moveToFirst()) {
-                currentFav = c.getInt(0) == 1
-            }
-        }
-        val nextFav = !currentFav
-        val cv = ContentValues().apply { put("is_favorite", if (nextFav) 1 else 0) }
-        db.update("channels", cv, "id = ?", arrayOf(channelId.toString()))
-        return nextFav
+        db.execSQL("DELETE FROM channels")
+        prefs.edit()
+            .remove(KEY_LAST_CHANNEL_ID)
+            .remove(KEY_PREV_CHANNEL_ID)
+            .remove(KEY_SUB_URL)
+            .remove(KEY_SOURCE_LABEL)
+            .apply()
     }
 
-    fun getAllChannels(): List<ChannelItem> {
-        val list = ArrayList<ChannelItem>()
-        val db = dbHelper.readableDatabase
-        db.rawQuery(
-            "SELECT id, group_name, name, urls_json, is_favorite FROM channels ORDER BY is_favorite DESC, sort_order ASC",
-            null
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                list.add(readRow(cursor))
-            }
+    fun saveLastChannelId(channelId: Long) {
+        val currentLast = prefs.getLong(KEY_LAST_CHANNEL_ID, -1L)
+        val editor = prefs.edit()
+        if (currentLast > 0L && currentLast != channelId) {
+            editor.putLong(KEY_PREV_CHANNEL_ID, currentLast)
         }
-        return list
+        editor.putLong(KEY_LAST_CHANNEL_ID, channelId).apply()
     }
 
-    fun getGroups(): List<String> {
-        val result = ArrayList<String>()
-        val db = dbHelper.readableDatabase
-        var hasFavorites = false
-        db.rawQuery("SELECT COUNT(1) FROM channels WHERE is_favorite = 1", null).use { c ->
-            if (c.moveToFirst() && c.getInt(0) > 0) {
-                hasFavorites = true
-            }
-        }
-        if (hasFavorites) {
-            result.add(GROUP_FAVORITES)
-        }
-        db.rawQuery("SELECT group_name FROM channels GROUP BY group_name ORDER BY MIN(sort_order) ASC", null).use { c ->
-            while (c.moveToNext()) {
-                result.add(c.getString(0))
-            }
-        }
-        return result
+    fun getLastChannelId(): Long = prefs.getLong(KEY_LAST_CHANNEL_ID, -1L)
+
+    fun getPreviousChannelId(): Long = prefs.getLong(KEY_PREV_CHANNEL_ID, -1L)
+
+    fun saveAspectRatioMode(mode: Int) {
+        prefs.edit().putInt(KEY_ASPECT_RATIO, mode).apply()
     }
 
-    fun getChannelsByGroup(group: String): List<ChannelItem> {
-        val list = ArrayList<ChannelItem>()
-        val db = dbHelper.readableDatabase
-        val cursor = if (group == GROUP_FAVORITES) {
-            db.rawQuery(
-                "SELECT id, group_name, name, urls_json, is_favorite FROM channels WHERE is_favorite = 1 ORDER BY sort_order ASC",
-                null
-            )
-        } else {
-            db.rawQuery(
-                "SELECT id, group_name, name, urls_json, is_favorite FROM channels WHERE group_name = ? ORDER BY is_favorite DESC, sort_order ASC",
-                arrayOf(group)
-            )
-        }
-        cursor.use {
-            while (it.moveToNext()) {
-                list.add(readRow(it))
-            }
-        }
-        return list
+    fun getAspectRatioMode(): Int = prefs.getInt(KEY_ASPECT_RATIO, ASPECT_ORIGINAL)
+
+    fun saveUserAgent(ua: String) {
+        prefs.edit().putString(KEY_USER_AGENT, ua).apply()
     }
 
-    private fun readRow(cursor: android.database.Cursor): ChannelItem {
-        val id = cursor.getLong(0)
-        val group = cursor.getString(1)
-        val name = cursor.getString(2)
-        val json = cursor.getString(3)
-        val fav = cursor.getInt(4) == 1
-        val urls = ArrayList<String>()
-        val arr = JSONArray(json)
-        for (i in 0 until arr.length()) {
-            val u = arr.optString(i)
-            if (u.isNotEmpty()) urls.add(u)
-        }
-        return ChannelItem(id = id, group = group, name = name, urls = urls, isFavorite = fav)
-    }
+    fun getUserAgent(): String = prefs.getString(KEY_USER_AGENT, DEFAULT_USER_AGENT)
+        .orEmpty()
+        .ifBlank { DEFAULT_USER_AGENT }
 
-    private class LiveDbHelper(context: Context) : SQLiteOpenHelper(context, "slim_live.db", null, 1) {
+    fun getSubscriptionUrl(): String = prefs.getString(KEY_SUB_URL, "").orEmpty()
+
+    private class LiveDbHelper(context: Context) : SQLiteOpenHelper(
+        context,
+        "slim_iptv.db",
+        null,
+        1
+    ) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL(
                 """
-                CREATE TABLE channels (
+                CREATE TABLE channels(
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    sort_order INTEGER NOT NULL,
                     group_name TEXT NOT NULL,
                     name TEXT NOT NULL,
-                    urls_json TEXT NOT NULL,
-                    is_favorite INTEGER NOT NULL DEFAULT 0
+                    urls_joined TEXT NOT NULL,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0
                 )
                 """.trimIndent()
             )
