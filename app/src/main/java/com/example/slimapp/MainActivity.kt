@@ -527,11 +527,31 @@ class MainActivity : Activity() {
         else -> "原始比例"
     }
 
+    private fun getDecodeModeLabel(mode: Int = repository.getDecodeMode()): String = when (mode) {
+        LiveRepository.DECODE_PREFER_SW -> "优先软解"
+        else -> "自动"
+    }
+
+    private fun toggleDecodeMode() {
+        val next = if (repository.getDecodeMode() == LiveRepository.DECODE_PREFER_SW) {
+            LiveRepository.DECODE_AUTO
+        } else {
+            LiveRepository.DECODE_PREFER_SW
+        }
+        repository.saveDecodeMode(next)
+        val label = getDecodeModeLabel(next)
+        Toast.makeText(this, "解码模式：$label", Toast.LENGTH_SHORT).show()
+        if (currentChannel != null && isNetworkAvailable) {
+            playerManager.recreateForDecodeModeChange()
+        }
+    }
+
     private fun initPlayer() {
         playerManager = LivePlayerManager(
             context = applicationContext,
             playerView = playerView,
             userAgentProvider = { repository.getUserAgent() },
+            decodeModeProvider = { repository.getDecodeMode() },
             listener = object : LivePlayerManager.Listener {
                 override fun onPlayingStarted(channel: ChannelItem, lineIndex: Int) {
                     currentChannel = channel
@@ -745,7 +765,7 @@ class MainActivity : Activity() {
         val indexInAll = all.indexOfFirst { it.id == channel.id }
         val numPrefix = if (indexInAll >= 0) "#${indexInAll + 1} " else ""
         tvChannelTitle.text = "$numPrefix${if (channel.isFavorite) "★ " else ""}${channel.name}"
-        tvStreamMeta.text = "${channel.group}  |  线路 ${lineIndex + 1}/${channel.urls.size}  |  ${getAspectRatioLabel()}"
+        tvStreamMeta.text = "${channel.group}  |  线路 ${lineIndex + 1}/${channel.urls.size}  |  ${getAspectRatioLabel()}  |  ${getDecodeModeLabel()}"
         updateClockAndSpeedText()
     }
 
@@ -872,6 +892,7 @@ class MainActivity : Activity() {
         activeDialog?.dismiss()
         val items = arrayOf(
             "回看上一台",
+            "解码模式（当前：${getDecodeModeLabel()}）",
             "选择手机本地直播源（.txt）",
             "切换画面比例（当前：${getAspectRatioLabel()}）",
             "清空本地直播源"
@@ -881,9 +902,10 @@ class MainActivity : Activity() {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> switchToPreviousChannel()
-                    1 -> openLocalSourcePicker()
-                    2 -> cycleAspectRatio()
-                    3 -> {
+                    1 -> toggleDecodeMode()
+                    2 -> openLocalSourcePicker()
+                    3 -> cycleAspectRatio()
+                    4 -> {
                         repository.clearAllSources()
                         playerManager.stopAndRelease()
                         currentChannel = null
