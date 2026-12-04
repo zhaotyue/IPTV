@@ -97,6 +97,8 @@ class MainActivity : Activity() {
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
     private var activeDialog: AlertDialog? = null
 
+    private val digitBuffer = StringBuilder()
+
     private val hideInfoRunnable = Runnable {
         infoBanner.visibility = View.GONE
     }
@@ -107,6 +109,10 @@ class MainActivity : Activity() {
 
     private val hideGestureHintRunnable = Runnable {
         tvGestureHint.visibility = View.GONE
+    }
+
+    private val commitDigitChannelRunnable = Runnable {
+        commitDigitChannelSelection()
     }
 
     private val statusTickerRunnable = object : Runnable {
@@ -355,7 +361,7 @@ class MainActivity : Activity() {
         drawerOverlay.addView(columnsContainer)
 
         val footerHint = TextView(this).apply {
-            text = "触屏：左亮度 / 中上下换台 / 右音量   遥控：OK选台 / 左右切线"
+            text = "触屏：左亮度 / 中上下换台 / 右音量   遥控：数字选台 / OK选台 / 左右切线"
             setTextColor(0xFF99A6BA.toInt())
             textSize = 12f
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -644,6 +650,70 @@ class MainActivity : Activity() {
         playChannel(ch, nextLine, showOverlay = true)
     }
 
+    private fun switchToPreviousChannel() {
+        val prevId = repository.getPreviousChannelId()
+        if (prevId <= 0L || prevId == currentChannel?.id) {
+            Toast.makeText(this, "暂无可回看的上一台", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val prevChannel = repository.getAllChannels().firstOrNull { it.id == prevId }
+        if (prevChannel == null) {
+            Toast.makeText(this, "上一台频道已不存在", Toast.LENGTH_SHORT).show()
+            return
+        }
+        syncDrawerSelectionToChannel(prevChannel)
+        playChannel(prevChannel, 0, showOverlay = true)
+        showCenterHint("回看上一台：${prevChannel.name}", autoHide = true)
+    }
+
+    private fun handleDigitKey(digit: Int) {
+        if (digitBuffer.length >= 4) {
+            digitBuffer.clear()
+        }
+        digitBuffer.append(digit)
+        showCenterHint("选台编号：${digitBuffer}（按OK立即跳转）", autoHide = false)
+        mainHandler.removeCallbacks(commitDigitChannelRunnable)
+        mainHandler.postDelayed(commitDigitChannelRunnable, 1500L)
+    }
+
+    private fun commitDigitChannelSelection() {
+        mainHandler.removeCallbacks(commitDigitChannelRunnable)
+        val raw = digitBuffer.toString()
+        digitBuffer.clear()
+        val channelNumber = raw.toIntOrNull() ?: return
+        if (channelNumber <= 0) {
+            hideCenterHint()
+            return
+        }
+        val all = repository.getAllChannels()
+        if (all.isEmpty()) {
+            hideCenterHint()
+            return
+        }
+        val target = all.getOrNull(channelNumber - 1)
+        if (target == null) {
+            showCenterHint("未找到第 $channelNumber 号频道（共 ${all.size} 个）", autoHide = true)
+            return
+        }
+        hideDrawer()
+        syncDrawerSelectionToChannel(target)
+        playChannel(target, 0, showOverlay = true)
+    }
+
+    private fun extractDigitFromKeyCode(keyCode: Int): Int? = when (keyCode) {
+        KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> 0
+        KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_NUMPAD_1 -> 1
+        KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_NUMPAD_2 -> 2
+        KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_NUMPAD_3 -> 3
+        KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_NUMPAD_4 -> 4
+        KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_NUMPAD_5 -> 5
+        KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_NUMPAD_6 -> 6
+        KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_NUMPAD_7 -> 7
+        KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_NUMPAD_8 -> 8
+        KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_NUMPAD_9 -> 9
+        else -> null
+    }
+
     private fun toggleFavoriteChannel(channel: ChannelItem) {
         val nowFav = repository.toggleFavorite(channel.id)
         rebuildCatalog()
@@ -671,7 +741,10 @@ class MainActivity : Activity() {
     }
 
     private fun updateInfoBanner(channel: ChannelItem, lineIndex: Int) {
-        tvChannelTitle.text = "${if (channel.isFavorite) "★ " else ""}${channel.name}"
+        val all = repository.getAllChannels()
+        val indexInAll = all.indexOfFirst { it.id == channel.id }
+        val numPrefix = if (indexInAll >= 0) "#${indexInAll + 1} " else ""
+        tvChannelTitle.text = "$numPrefix${if (channel.isFavorite) "★ " else ""}${channel.name}"
         tvStreamMeta.text = "${channel.group}  |  线路 ${lineIndex + 1}/${channel.urls.size}  |  ${getAspectRatioLabel()}"
         updateClockAndSpeedText()
     }
@@ -706,12 +779,26 @@ class MainActivity : Activity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
             val drawerVisible = drawerOverlay.visibility == View.VISIBLE
+
+            extractDigitFromKeyCode(event.keyCode)?.let { digit ->
+                handleDigitKey(digit)
+                return true
+            }
+
             when (event.keyCode) {
+                KeyEvent.KEYCODE_LAST_CHANNEL -> {
+                    switchToPreviousChannel()
+                    return true
+                }
                 KeyEvent.KEYCODE_MENU -> {
                     showSettingsMenu()
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (digitBuffer.isNotEmpty()) {
+                        commitDigitChannelSelection()
+                        return true
+                    }
                     if (event.isLongPress) {
                         if (drawerVisible && channelListView.hasFocus()) {
                             val pos = channelListView.selectedItemPosition
@@ -757,6 +844,12 @@ class MainActivity : Activity() {
                     }
                 }
                 KeyEvent.KEYCODE_BACK -> {
+                    if (digitBuffer.isNotEmpty()) {
+                        digitBuffer.clear()
+                        mainHandler.removeCallbacks(commitDigitChannelRunnable)
+                        hideCenterHint()
+                        return true
+                    }
                     if (drawerVisible) {
                         hideDrawer()
                         return true
@@ -778,6 +871,7 @@ class MainActivity : Activity() {
     private fun showSettingsMenu() {
         activeDialog?.dismiss()
         val items = arrayOf(
+            "回看上一台",
             "选择手机本地直播源（.txt）",
             "切换画面比例（当前：${getAspectRatioLabel()}）",
             "清空本地直播源"
@@ -786,9 +880,10 @@ class MainActivity : Activity() {
             .setTitle("设置")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> openLocalSourcePicker()
-                    1 -> cycleAspectRatio()
-                    2 -> {
+                    0 -> switchToPreviousChannel()
+                    1 -> openLocalSourcePicker()
+                    2 -> cycleAspectRatio()
+                    3 -> {
                         repository.clearAllSources()
                         playerManager.stopAndRelease()
                         currentChannel = null
@@ -970,7 +1065,7 @@ class MainActivity : Activity() {
             val playing = item.id == currentChannel?.id
             val star = if (item.isFavorite) "★ " else ""
             val lineBadge = if (item.urls.size > 1) " [${item.urls.size}源]" else ""
-            tv.text = "$star${item.name}$lineBadge"
+            tv.text = "#${position + 1} $star${item.name}$lineBadge"
             tv.setTextColor(if (playing) 0xFFFFD54F.toInt() else Color.WHITE)
             tv.paint.isFakeBoldText = playing
             tv.setBackgroundColor(if (playing) 0xFF22334D.toInt() else Color.TRANSPARENT)
