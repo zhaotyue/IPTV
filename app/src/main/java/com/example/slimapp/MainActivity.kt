@@ -6,6 +6,10 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -33,6 +37,7 @@ import androidx.media3.ui.PlayerView
 import com.example.slimapp.data.ChannelItem
 import com.example.slimapp.data.LiveRepository
 import com.example.slimapp.data.SourceParser
+import com.example.slimapp.net.NetworkUtils
 import com.example.slimapp.player.LivePlayerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -87,6 +92,9 @@ class MainActivity : Activity() {
     private lateinit var channelAdapter: ChannelAdapter
 
     private var lastBackPressTime: Long = 0L
+    private var isNetworkAvailable: Boolean = true
+    private var pendingReconnectOnNetwork: Boolean = false
+    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
     private var activeDialog: AlertDialog? = null
 
     private val hideInfoRunnable = Runnable {
@@ -115,6 +123,7 @@ class MainActivity : Activity() {
         repository = LiveRepository(applicationContext)
         buildUi()
         initPlayer()
+        registerNetworkMonitor()
         loadInitialChannels()
         handleIncomingIntent(intent)
     }
@@ -127,8 +136,12 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         enterImmersiveFullscreen()
-        currentChannel?.let {
-            playChannel(it, currentLineIndex, showOverlay = false)
+        val ch = currentChannel
+        if (ch != null && isNetworkAvailable) {
+            playChannel(ch, currentLineIndex, showOverlay = false)
+        } else if (ch != null) {
+            pendingReconnectOnNetwork = true
+            showCenterHint("等待网络连接恢复...", autoHide = false)
         }
     }
 
@@ -142,6 +155,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacksAndMessages(null)
+        unregisterNetworkMonitor()
         playerManager.stopAndRelease()
         activeDialog?.dismiss()
         uiScope.cancel()
@@ -443,7 +457,6 @@ class MainActivity : Activity() {
                         2 -> {
                             if (!channelSwitchedInDrag && abs(dy) > dp(45)) {
                                 channelSwitchedInDrag = true
-                                // 手指上滑看下一台，下滑看上一台
                                 if (dy > 0) switchChannelByOffset(1) else switchChannelByOffset(-1)
                             }
                         }
@@ -592,6 +605,14 @@ class MainActivity : Activity() {
     private fun playChannel(channel: ChannelItem, lineIndex: Int, showOverlay: Boolean) {
         currentChannel = channel
         currentLineIndex = lineIndex.coerceIn(0, (channel.urls.size - 1).coerceAtLeast(0))
+        if (!isNetworkAvailable) {
+            pendingReconnectOnNetwork = true
+            playerManager.stopAndRelease()
+            setKeepScreenOn(false)
+            showCenterHint("当前无网络连接，恢复后自动重连 ${channel.name}", autoHide = false)
+            return
+        }
+        pendingReconnectOnNetwork = false
         playerManager.play(channel, currentLineIndex)
         if (showOverlay) {
             showInfoBanner(channel, currentLineIndex)
@@ -836,6 +857,54 @@ class MainActivity : Activity() {
             return
         }
         importFromLocalUri(dataUri)
+    }
+
+    private fun registerNetworkMonitor() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        isNetworkAvailable = NetworkUtils.isOnline(applicationContext)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                mainHandler.post {
+                    val wasOffline = !isNetworkAvailable
+                    isNetworkAvailable = true
+                    if (wasOffline || pendingReconnectOnNetwork) {
+                        pendingReconnectOnNetwork = false
+                        currentChannel?.let {
+                            playChannel(it, currentLineIndex, showOverlay = true)
+                        }
+                    }
+                }
+            }
+
+            override fun onLost(network: Network) {
+                mainHandler.post {
+                    isNetworkAvailable = NetworkUtils.isOnline(applicationContext)
+                    if (!isNetworkAvailable) {
+                        pendingReconnectOnNetwork = true
+                        setKeepScreenOn(false)
+                        showCenterHint("网络连接已断开，恢复后自动重连...", autoHide = false)
+                    }
+                }
+            }
+        }
+        connectivityCallback = callback
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(callback)
+            } else {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(request, callback)
+            }
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = connectivityCallback ?: return
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        runCatching { cm.unregisterNetworkCallback(cb) }
+        connectivityCallback = null
     }
 
     private fun setKeepScreenOn(enable: Boolean) {
