@@ -1,11 +1,28 @@
 package com.example.slimapp.net
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
 object NetworkUtils {
+
+    @Suppress("DEPRECATION")
+    fun isOnline(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } else {
+            val info = cm.activeNetworkInfo
+            return info != null && info.isConnected
+        }
+    }
 
     fun getLocalIpAddress(): String {
         runCatching {
