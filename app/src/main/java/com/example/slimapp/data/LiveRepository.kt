@@ -31,7 +31,7 @@ class LiveRepository(context: Context) {
         val db = dbHelper.readableDatabase
         val cursor = db.rawQuery(
             """
-            SELECT id, group_name, name, urls_joined, is_favorite, sort_order
+            SELECT id, group_name, name, urls_joined, is_favorite
             FROM channels
             ORDER BY is_favorite DESC, sort_order ASC, id ASC
             """.trimIndent(),
@@ -51,8 +51,7 @@ class LiveRepository(context: Context) {
                             group = it.getString(1).orEmpty().ifBlank { "默认分组" },
                             name = it.getString(2).orEmpty(),
                             urls = urls,
-                            isFavorite = it.getInt(4) == 1,
-                            sortOrder = it.getInt(5)
+                            isFavorite = it.getInt(4) == 1
                         )
                     )
                 }
@@ -84,7 +83,6 @@ class LiveRepository(context: Context) {
         }
         return filtered.sortedWith(
             compareByDescending<ChannelItem> { it.isFavorite }
-                .thenBy { it.sortOrder }
                 .thenBy { it.id }
         )
     }
@@ -106,7 +104,7 @@ class LiveRepository(context: Context) {
     }
 
     fun replaceChannelsPreservingFavorites(
-        parsed: List<ParsedChannel>,
+        parsed: List<ChannelItem>,
         sourceLabel: String,
         subscriptionUrl: String?
     ) {
@@ -124,7 +122,7 @@ class LiveRepository(context: Context) {
                 val urlsJoined = item.urls.joinToString("\n")
                 db.execSQL(
                     "INSERT INTO channels(group_name, name, urls_joined, is_favorite, sort_order) VALUES(?, ?, ?, ?, ?)",
-                    arrayOf(item.group, item.name, urlsJoined, isFav, index)
+                    arrayOf(item.group.ifBlank { "默认分组" }, item.name, urlsJoined, isFav, index)
                 )
             }
             db.setTransactionSuccessful()
