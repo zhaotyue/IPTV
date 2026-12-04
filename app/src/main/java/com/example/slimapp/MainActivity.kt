@@ -7,10 +7,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioManager
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -87,10 +83,6 @@ class MainActivity : Activity() {
     private lateinit var channelAdapter: ChannelAdapter
 
     private var lastBackPressTime: Long = 0L
-    private var isNetworkAvailable: Boolean = true
-    private var pendingReconnectOnNetwork: Boolean = false
-    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
-
     private var activeDialog: AlertDialog? = null
 
     private val hideInfoRunnable = Runnable {
@@ -119,7 +111,6 @@ class MainActivity : Activity() {
         repository = LiveRepository(applicationContext)
         buildUi()
         initPlayer()
-        registerNetworkMonitor()
         loadInitialChannels()
         handleIncomingIntent(intent)
     }
@@ -132,12 +123,8 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         enterImmersiveFullscreen()
-        val ch = currentChannel
-        if (ch != null && isNetworkAvailable) {
-            playChannel(ch, currentLineIndex, showOverlay = false)
-        } else if (ch != null) {
-            pendingReconnectOnNetwork = true
-            showCenterHint("等待网络连接恢复...", autoHide = false)
+        currentChannel?.let {
+            playChannel(it, currentLineIndex, showOverlay = false)
         }
     }
 
@@ -151,7 +138,6 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacksAndMessages(null)
-        unregisterNetworkMonitor()
         lanServer?.stopServer()
         playerManager.stopAndRelease()
         activeDialog?.dismiss()
@@ -192,7 +178,6 @@ class MainActivity : Activity() {
 
         setupTouchGestures()
 
-        // 中央状态提示（缓冲/线路全失败/等待网络）
         tvCenterHint = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 18f
@@ -207,7 +192,6 @@ class MainActivity : Activity() {
         }
         rootContainer.addView(tvCenterHint)
 
-        // 手势亮度/音量提示
         tvGestureHint = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 16f
@@ -224,7 +208,6 @@ class MainActivity : Activity() {
         }
         rootContainer.addView(tvGestureHint)
 
-        // 切台信息浮层（3秒自动隐藏）
         infoBanner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xCC10141C.toInt())
@@ -259,7 +242,6 @@ class MainActivity : Activity() {
         infoBanner.addView(tvClockAndSpeed)
         rootContainer.addView(infoBanner)
 
-        // 左侧双列选台抽屉
         drawerOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xE60B0F17.toInt())
@@ -281,15 +263,9 @@ class MainActivity : Activity() {
             )
         }
 
-        val btnRefresh = createActionButton("刷新源") {
-            refreshRemoteSource()
-        }
-        val btnManage = createActionButton("导入/管理源") {
-            showSettingsMenu()
-        }
-        val btnAspect = createActionButton("画面比例") {
-            toggleAspectRatio()
-        }
+        val btnRefresh = createActionButton("刷新源") { refreshRemoteSource() }
+        val btnManage = createActionButton("导入/管理源") { showSettingsMenu() }
+        val btnAspect = createActionButton("画面比例") { toggleAspectRatio() }
 
         topBar.addView(btnRefresh, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) })
         topBar.addView(btnManage, LinearLayout.LayoutParams(0, dp(40), 1.2f).apply { rightMargin = dp(6) })
@@ -526,12 +502,6 @@ class MainActivity : Activity() {
     private fun playChannel(channel: ChannelItem, lineIndex: Int, showOverlay: Boolean) {
         currentChannel = channel
         currentLineIndex = lineIndex.coerceIn(0, (channel.urls.size - 1).coerceAtLeast(0))
-        if (!isNetworkAvailable) {
-            pendingReconnectOnNetwork = true
-            showCenterHint("当前无网络连接，恢复后自动播放 ${channel.name}", autoHide = false)
-            return
-        }
-        pendingReconnectOnNetwork = false
         playerManager.play(channel, currentLineIndex)
         if (showOverlay) {
             showInfoBanner(channel, currentLineIndex)
@@ -754,20 +724,14 @@ class MainActivity : Activity() {
         activeDialog?.dismiss()
         if (lanServer == null) {
             lanServer = LanPushServer(
-                onPushUrl = { url ->
-                    runOnUiThread {
-                        importFromUrl(url)
-                    }
-                },
+                onPushUrl = { url -> runOnUiThread { importFromUrl(url) } },
                 onPushContent = { rawText, sourceLabel ->
-                    runOnUiThread {
-                        importFromRawText(rawText, sourceLabel, subscriptionUrl = null)
-                    }
+                    runOnUiThread { importFromRawText(rawText, sourceLabel, subscriptionUrl = null) }
                 }
             )
         }
         val port = lanServer!!.startServer()
-        val ip = NetworkUtils.getLocalIpAddress(applicationContext)
+        val ip = NetworkUtils.getLocalIpAddress()
         val serverUrl = "http://$ip:$port"
         val qrBitmap: Bitmap? = NetworkUtils.generateQrBitmap(serverUrl, dp(200))
 
@@ -812,9 +776,7 @@ class MainActivity : Activity() {
             .setView(editText)
             .setPositiveButton("拉取并保存") { _, _ ->
                 val url = editText.text?.toString()?.trim().orEmpty()
-                if (url.isNotEmpty()) {
-                    importFromUrl(url)
-                }
+                if (url.isNotEmpty()) importFromUrl(url)
             }
             .setNegativeButton("取消", null)
             .setOnDismissListener { enterImmersiveFullscreen() }
@@ -904,53 +866,6 @@ class MainActivity : Activity() {
                 importFromRawText(text, "本地文件", subscriptionUrl = null)
             }
         }
-    }
-
-    private fun registerNetworkMonitor() {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        isNetworkAvailable = NetworkUtils.isOnline(applicationContext)
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                mainHandler.post {
-                    val wasOffline = !isNetworkAvailable
-                    isNetworkAvailable = true
-                    if (wasOffline || pendingReconnectOnNetwork) {
-                        pendingReconnectOnNetwork = false
-                        currentChannel?.let {
-                            playChannel(it, currentLineIndex, showOverlay = true)
-                        }
-                    }
-                }
-            }
-
-            override fun onLost(network: Network) {
-                mainHandler.post {
-                    isNetworkAvailable = NetworkUtils.isOnline(applicationContext)
-                    if (!isNetworkAvailable) {
-                        pendingReconnectOnNetwork = true
-                        showCenterHint("网络连接已断开，等待恢复...", autoHide = false)
-                    }
-                }
-            }
-        }
-        connectivityCallback = callback
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                cm.registerDefaultNetworkCallback(callback)
-            } else {
-                val request = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
-                cm.registerNetworkCallback(request, callback)
-            }
-        }
-    }
-
-    private fun unregisterNetworkMonitor() {
-        val cb = connectivityCallback ?: return
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        runCatching { cm.unregisterNetworkCallback(cb) }
-        connectivityCallback = null
     }
 
     private fun setKeepScreenOn(enable: Boolean) {
