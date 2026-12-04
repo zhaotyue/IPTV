@@ -45,7 +45,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -659,7 +659,8 @@ jobs:
             -PAPP_NAME="$APP_NAME_VAL" \
             -PAPP_ID="$PKG_NAME_VAL" \
             -PABI_MODE="$ABI_VAL" \
-            --no-daemon
+            --no-daemon \
+            --stacktrace
 
           rm -rf artifacts-out
           mkdir -p artifacts-out
