@@ -15,10 +15,14 @@ class LiveRepository(context: Context) {
         const val ASPECT_FILL = 4
         const val GROUP_FAVORITES = "我的收藏"
 
+        const val DECODE_AUTO = 0
+        const val DECODE_PREFER_SW = 1
+
         private const val PREFS_NAME = "slim_iptv_prefs"
         private const val KEY_LAST_CHANNEL_ID = "last_channel_id"
         private const val KEY_PREV_CHANNEL_ID = "prev_channel_id"
         private const val KEY_ASPECT_RATIO = "aspect_ratio_mode"
+        private const val KEY_DECODE_MODE = "decode_mode"
         private const val KEY_USER_AGENT = "user_agent"
         private const val KEY_SUB_URL = "subscription_url"
         private const val KEY_SOURCE_LABEL = "source_label"
@@ -165,6 +169,13 @@ class LiveRepository(context: Context) {
     }
 
     fun getAspectRatioMode(): Int = prefs.getInt(KEY_ASPECT_RATIO, ASPECT_ORIGINAL)
+
+    fun saveDecodeMode(mode: Int) {
+        val normalized = if (mode == DECODE_PREFER_SW) DECODE_PREFER_SW else DECODE_AUTO
+        prefs.edit().putInt(KEY_DECODE_MODE, normalized).apply()
+    }
+
+    fun getDecodeMode(): Int = prefs.getInt(KEY_DECODE_MODE, DECODE_AUTO)
 
     fun saveUserAgent(ua: String) {
         prefs.edit().putString(KEY_USER_AGENT, ua).apply()
