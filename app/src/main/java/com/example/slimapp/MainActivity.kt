@@ -54,6 +54,10 @@ import kotlin.math.abs
 
 class MainActivity : Activity() {
 
+    companion object {
+        private const val REQUEST_PICK_LOCAL_SOURCE = 10086
+    }
+
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -148,6 +152,15 @@ class MainActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             enterImmersiveFullscreen()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_PICK_LOCAL_SOURCE && resultCode == RESULT_OK) {
+            val pickedUri: Uri = data?.data ?: return
+            importFromLocalUri(pickedUri)
         }
     }
 
@@ -691,6 +704,7 @@ class MainActivity : Activity() {
             "切换画面比例（当前：原始比例）"
         }
         val items = arrayOf(
+            "选择手机本地直播源文件（.txt）",
             "局域网手机扫码传源（推荐）",
             "手动输入订阅链接",
             "手动刷新当前订阅源",
@@ -702,12 +716,13 @@ class MainActivity : Activity() {
             .setTitle("直播设置与源管理")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showLanPushDialog()
-                    1 -> showUrlInputDialog()
-                    2 -> refreshRemoteSource()
-                    3 -> toggleAspectRatio()
-                    4 -> showUserAgentDialog()
-                    5 -> {
+                    0 -> openLocalSourcePicker()
+                    1 -> showLanPushDialog()
+                    2 -> showUrlInputDialog()
+                    3 -> refreshRemoteSource()
+                    4 -> toggleAspectRatio()
+                    5 -> showUserAgentDialog()
+                    6 -> {
                         repository.clearAllSources()
                         playerManager.stopAndRelease()
                         currentChannel = null
@@ -718,6 +733,21 @@ class MainActivity : Activity() {
             }
             .setOnDismissListener { enterImmersiveFullscreen() }
             .show()
+    }
+
+    private fun openLocalSourcePicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/plain", "application/octet-stream", "*/*"))
+        }
+        val launched = runCatching {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQUEST_PICK_LOCAL_SOURCE)
+        }.isSuccess
+        if (!launched) {
+            Toast.makeText(this, "当前设备未找到可用的文件选择器", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showLanPushDialog() {
@@ -832,6 +862,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun importFromLocalUri(uri: Uri) {
+        showCenterHint("正在读取本地直播源文件...", autoHide = false)
+        uiScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                }.getOrNull()
+            }
+            if (!text.isNullOrBlank()) {
+                importFromRawText(text, "本地文件", subscriptionUrl = null)
+            } else {
+                hideCenterHint()
+                Toast.makeText(this@MainActivity, "无法读取该文件或文件内容为空", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     private fun importFromRawText(rawText: String, sourceLabel: String, subscriptionUrl: String?) {
         val parsed = SourceParser.parse(rawText)
         if (parsed.isEmpty()) {
@@ -856,16 +903,7 @@ class MainActivity : Activity() {
             importFromUrl(dataUri.toString())
             return
         }
-        uiScope.launch {
-            val text = withContext(Dispatchers.IO) {
-                runCatching {
-                    contentResolver.openInputStream(dataUri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                }.getOrNull()
-            }
-            if (!text.isNullOrBlank()) {
-                importFromRawText(text, "本地文件", subscriptionUrl = null)
-            }
-        }
+        importFromLocalUri(dataUri)
     }
 
     private fun setKeepScreenOn(enable: Boolean) {
