@@ -42,7 +42,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -659,8 +659,7 @@ jobs:
             -PAPP_NAME="$APP_NAME_VAL" \
             -PAPP_ID="$PKG_NAME_VAL" \
             -PABI_MODE="$ABI_VAL" \
-            --no-daemon \
-            --stacktrace
+            --no-daemon
 
           rm -rf artifacts-out
           mkdir -p artifacts-out
