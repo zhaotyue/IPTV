@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.AudioManager
 import android.net.Uri
@@ -13,7 +12,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.InputType
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
@@ -25,9 +23,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.BaseAdapter
 import android.widget.Button
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -37,9 +33,6 @@ import androidx.media3.ui.PlayerView
 import com.example.slimapp.data.ChannelItem
 import com.example.slimapp.data.LiveRepository
 import com.example.slimapp.data.SourceParser
-import com.example.slimapp.net.HttpClientFactory
-import com.example.slimapp.net.LanPushServer
-import com.example.slimapp.net.NetworkUtils
 import com.example.slimapp.player.LivePlayerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +49,13 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_PICK_LOCAL_SOURCE = 10086
+
+        // 0: 原始比例, 1: 16:9, 2: 4:3, 3: 21:9, 4: 铺满屏幕
+        const val RATIO_ORIGINAL = 0
+        const val RATIO_16_9 = 1
+        const val RATIO_4_3 = 2
+        const val RATIO_21_9 = 3
+        const val RATIO_FILL = 4
     }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -63,9 +63,9 @@ class MainActivity : Activity() {
 
     private lateinit var repository: LiveRepository
     private lateinit var playerManager: LivePlayerManager
-    private var lanServer: LanPushServer? = null
 
     private lateinit var rootContainer: FrameLayout
+    private lateinit var playerFrame: AspectRatioFrameLayout
     private lateinit var playerView: PlayerView
     private lateinit var drawerOverlay: LinearLayout
     private lateinit var groupListView: ListView
@@ -142,7 +142,6 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacksAndMessages(null)
-        lanServer?.stopServer()
         playerManager.stopAndRelease()
         activeDialog?.dismiss()
         uiScope.cancel()
@@ -173,22 +172,28 @@ class MainActivity : Activity() {
             )
         }
 
+        playerFrame = AspectRatioFrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+        }
+
         playerView = PlayerView(this).apply {
             useController = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
             setShutterBackgroundColor(Color.BLACK)
-            resizeMode = if (repository.getAspectRatioMode() == LiveRepository.ASPECT_FILL) {
-                AspectRatioFrameLayout.RESIZE_MODE_FILL
-            } else {
-                AspectRatioFrameLayout.RESIZE_MODE_FIT
-            }
+            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        rootContainer.addView(playerView)
+        playerFrame.addView(playerView)
+        rootContainer.addView(playerFrame)
 
+        applyAspectRatio(getSavedAspectRatio(), showToast = false)
         setupTouchGestures()
 
         tvCenterHint = TextView(this).apply {
@@ -276,13 +281,13 @@ class MainActivity : Activity() {
             )
         }
 
-        val btnRefresh = createActionButton("刷新源") { refreshRemoteSource() }
-        val btnManage = createActionButton("导入/管理源") { showSettingsMenu() }
-        val btnAspect = createActionButton("画面比例") { toggleAspectRatio() }
+        val btnPickFile = createActionButton("本地源") { openLocalSourcePicker() }
+        val btnAspect = createActionButton("画面比例") { cycleAspectRatio() }
+        val btnMore = createActionButton("更多") { showSettingsMenu() }
 
-        topBar.addView(btnRefresh, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) })
-        topBar.addView(btnManage, LinearLayout.LayoutParams(0, dp(40), 1.2f).apply { rightMargin = dp(6) })
-        topBar.addView(btnAspect, LinearLayout.LayoutParams(0, dp(40), 1f))
+        topBar.addView(btnPickFile, LinearLayout.LayoutParams(0, dp(40), 1.1f).apply { rightMargin = dp(6) })
+        topBar.addView(btnAspect, LinearLayout.LayoutParams(0, dp(40), 1.1f).apply { rightMargin = dp(6) })
+        topBar.addView(btnMore, LinearLayout.LayoutParams(0, dp(40), 0.9f))
         drawerOverlay.addView(topBar)
 
         val columnsContainer = LinearLayout(this).apply {
@@ -336,7 +341,7 @@ class MainActivity : Activity() {
         drawerOverlay.addView(columnsContainer)
 
         val footerHint = TextView(this).apply {
-            text = "遥控器：OK选台 / 菜单键更多设置 / 长按频道收藏"
+            text = "触屏：左亮度 / 中上下换台 / 右音量   遥控：OK选台 / 左右切线"
             setTextColor(0xFF99A6BA.toInt())
             textSize = 12f
             setPadding(dp(12), dp(8), dp(12), dp(8))
@@ -383,23 +388,32 @@ class MainActivity : Activity() {
             }
         })
 
+        // 0: 未锁定手势区, 1: 左侧亮度, 2: 中间上下换台, 3: 右侧音量
+        var gestureZone = 0
         var startY = 0f
         var startX = 0f
-        var isAdjusting = false
-        var isLeftSide = true
         var initialBrightness = 0.5f
         var initialVolume = 0
+        var channelSwitchedInDrag = false
+
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
 
         playerView.setOnTouchListener { _, event ->
             gestureDetector.onTouchEvent(event)
+            if (drawerOverlay.visibility == View.VISIBLE) {
+                return@setOnTouchListener true
+            }
+
+            val width = rootContainer.width.coerceAtLeast(1)
+            val height = rootContainer.height.coerceAtLeast(1)
+
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     startX = event.x
                     startY = event.y
-                    isAdjusting = false
-                    isLeftSide = startX < (rootContainer.width / 2f)
+                    gestureZone = 0
+                    channelSwitchedInDrag = false
                     val lp = window.attributes
                     initialBrightness = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
                     initialVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
@@ -407,18 +421,34 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_MOVE -> {
                     val dy = startY - event.y
                     val dx = event.x - startX
-                    if (!isAdjusting && abs(dy) > dp(24) && abs(dy) > abs(dx)) {
-                        isAdjusting = true
+                    if (gestureZone == 0 && abs(dy) > dp(24) && abs(dy) > abs(dx)) {
+                        val leftBoundary = width * 0.28f
+                        val rightBoundary = width * 0.72f
+                        gestureZone = when {
+                            startX < leftBoundary -> 1
+                            startX > rightBoundary -> 3
+                            else -> 2
+                        }
                     }
-                    if (isAdjusting && rootContainer.height > 0) {
-                        val deltaRatio = dy / (rootContainer.height * 0.65f)
-                        if (isLeftSide) {
+
+                    when (gestureZone) {
+                        1 -> {
+                            val deltaRatio = dy / (height * 0.65f)
                             val newBrightness = (initialBrightness + deltaRatio).coerceIn(0.02f, 1.0f)
                             val lp = window.attributes
                             lp.screenBrightness = newBrightness
                             window.attributes = lp
                             showGestureHint("亮度：${(newBrightness * 100).toInt()}%")
-                        } else {
+                        }
+                        2 -> {
+                            if (!channelSwitchedInDrag && abs(dy) > dp(45)) {
+                                channelSwitchedInDrag = true
+                                // 手指上滑看下一台，下滑看上一台
+                                if (dy > 0) switchChannelByOffset(1) else switchChannelByOffset(-1)
+                            }
+                        }
+                        3 -> {
+                            val deltaRatio = dy / (height * 0.65f)
                             val newVol = (initialVolume + (deltaRatio * maxVolume).toInt()).coerceIn(0, maxVolume)
                             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newVol, 0)
                             val pct = (newVol * 100f / maxVolume).toInt()
@@ -429,6 +459,53 @@ class MainActivity : Activity() {
             }
             true
         }
+    }
+
+    private fun getSavedAspectRatio(): Int {
+        val saved = repository.getAspectRatioMode()
+        return if (saved in RATIO_ORIGINAL..RATIO_FILL) saved else RATIO_ORIGINAL
+    }
+
+    private fun cycleAspectRatio() {
+        val next = (getSavedAspectRatio() + 1) % 5
+        repository.saveAspectRatioMode(next)
+        applyAspectRatio(next, showToast = true)
+    }
+
+    private fun applyAspectRatio(mode: Int, showToast: Boolean) {
+        when (mode) {
+            RATIO_16_9 -> {
+                playerFrame.setAspectRatio(16f / 9f)
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+            RATIO_4_3 -> {
+                playerFrame.setAspectRatio(4f / 3f)
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+            RATIO_21_9 -> {
+                playerFrame.setAspectRatio(21f / 9f)
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+            RATIO_FILL -> {
+                playerFrame.setAspectRatio(0f)
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            }
+            else -> {
+                playerFrame.setAspectRatio(0f)
+                playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+        }
+        if (showToast) {
+            Toast.makeText(this, "画面比例：${getAspectRatioLabel(mode)}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun getAspectRatioLabel(mode: Int = getSavedAspectRatio()): String = when (mode) {
+        RATIO_16_9 -> "16:9"
+        RATIO_4_3 -> "4:3"
+        RATIO_21_9 -> "21:9"
+        RATIO_FILL -> "铺满屏幕"
+        else -> "原始比例"
     }
 
     private fun initPlayer() {
@@ -459,7 +536,7 @@ class MainActivity : Activity() {
                 override fun onAllLinesFailed(channel: ChannelItem) {
                     setKeepScreenOn(false)
                     showCenterHint(
-                        "${channel.name} 所有线路（共${channel.urls.size}条）均无法播放\n按左/右键重试，或按上下键切换频道",
+                        "${channel.name} 所有线路（共${channel.urls.size}条）均无法播放\n可上下划切换频道或打开菜单选本地源",
                         autoHide = false
                     )
                 }
@@ -471,7 +548,7 @@ class MainActivity : Activity() {
         val channels = repository.getAllChannels()
         if (channels.isEmpty()) {
             showDrawer()
-            showCenterHint("暂无直播源，请点击“导入/管理源”添加", autoHide = false)
+            showCenterHint("暂无直播源，请点击“本地源”选择本地 .txt 文件", autoHide = false)
             return
         }
         rebuildCatalog()
@@ -552,25 +629,6 @@ class MainActivity : Activity() {
         Toast.makeText(this, if (nowFav) "已收藏：${channel.name}" else "已取消收藏：${channel.name}", Toast.LENGTH_SHORT).show()
     }
 
-    private fun toggleAspectRatio() {
-        val nextMode = if (repository.getAspectRatioMode() == LiveRepository.ASPECT_FILL) {
-            LiveRepository.ASPECT_FIT
-        } else {
-            LiveRepository.ASPECT_FILL
-        }
-        repository.saveAspectRatioMode(nextMode)
-        playerView.resizeMode = if (nextMode == LiveRepository.ASPECT_FILL) {
-            AspectRatioFrameLayout.RESIZE_MODE_FILL
-        } else {
-            AspectRatioFrameLayout.RESIZE_MODE_FIT
-        }
-        Toast.makeText(
-            this,
-            if (nextMode == LiveRepository.ASPECT_FILL) "画面比例：16:9 铺满" else "画面比例：原始比例",
-            Toast.LENGTH_SHORT
-        ).show()
-    }
-
     private fun showDrawer() {
         rebuildCatalog()
         currentChannel?.let { syncDrawerSelectionToChannel(it) }
@@ -593,7 +651,7 @@ class MainActivity : Activity() {
 
     private fun updateInfoBanner(channel: ChannelItem, lineIndex: Int) {
         tvChannelTitle.text = "${if (channel.isFavorite) "★ " else ""}${channel.name}"
-        tvStreamMeta.text = "${channel.group}  |  线路 ${lineIndex + 1}/${channel.urls.size}"
+        tvStreamMeta.text = "${channel.group}  |  线路 ${lineIndex + 1}/${channel.urls.size}  |  ${getAspectRatioLabel()}"
         updateClockAndSpeedText()
     }
 
@@ -698,31 +756,18 @@ class MainActivity : Activity() {
 
     private fun showSettingsMenu() {
         activeDialog?.dismiss()
-        val aspectText = if (repository.getAspectRatioMode() == LiveRepository.ASPECT_FILL) {
-            "切换画面比例（当前：16:9 铺满）"
-        } else {
-            "切换画面比例（当前：原始比例）"
-        }
         val items = arrayOf(
-            "选择手机本地直播源文件（.txt）",
-            "局域网手机扫码传源（推荐）",
-            "手动输入订阅链接",
-            "手动刷新当前订阅源",
-            aspectText,
-            "设置自定义 User-Agent",
+            "选择手机本地直播源（.txt）",
+            "切换画面比例（当前：${getAspectRatioLabel()}）",
             "清空本地直播源"
         )
         activeDialog = AlertDialog.Builder(this)
-            .setTitle("直播设置与源管理")
+            .setTitle("设置")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> openLocalSourcePicker()
-                    1 -> showLanPushDialog()
-                    2 -> showUrlInputDialog()
-                    3 -> refreshRemoteSource()
-                    4 -> toggleAspectRatio()
-                    5 -> showUserAgentDialog()
-                    6 -> {
+                    1 -> cycleAspectRatio()
+                    2 -> {
                         repository.clearAllSources()
                         playerManager.stopAndRelease()
                         currentChannel = null
@@ -750,120 +795,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showLanPushDialog() {
-        activeDialog?.dismiss()
-        if (lanServer == null) {
-            lanServer = LanPushServer(
-                onPushUrl = { url -> runOnUiThread { importFromUrl(url) } },
-                onPushContent = { rawText, sourceLabel ->
-                    runOnUiThread { importFromRawText(rawText, sourceLabel, subscriptionUrl = null) }
-                }
-            )
-        }
-        val port = lanServer!!.startServer()
-        val ip = NetworkUtils.getLocalIpAddress()
-        val serverUrl = "http://$ip:$port"
-        val qrBitmap: Bitmap? = NetworkUtils.generateQrBitmap(serverUrl, dp(200))
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(16), dp(20), dp(12))
-        }
-        if (qrBitmap != null) {
-            val iv = ImageView(this).apply {
-                setImageBitmap(qrBitmap)
-                layoutParams = LinearLayout.LayoutParams(dp(200), dp(200))
-            }
-            container.addView(iv)
-        }
-        val tvAddr = TextView(this).apply {
-            text = "手机与电视同一 Wi-Fi 下扫码或浏览器访问：\n$serverUrl\n支持粘贴订阅链接、文本或上传 .txt 文件"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(12), 0, 0)
-        }
-        container.addView(tvAddr)
-
-        activeDialog = AlertDialog.Builder(this)
-            .setTitle("局域网推送直播源")
-            .setView(container)
-            .setPositiveButton("完成") { d, _ -> d.dismiss() }
-            .setOnDismissListener { enterImmersiveFullscreen() }
-            .show()
-    }
-
-    private fun showUrlInputDialog() {
-        activeDialog?.dismiss()
-        val editText = EditText(this).apply {
-            hint = "https://example.com/live.txt"
-            setText(repository.getSubscriptionUrl())
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-        }
-        activeDialog = AlertDialog.Builder(this)
-            .setTitle("输入 DIYP / TXT 订阅地址")
-            .setView(editText)
-            .setPositiveButton("拉取并保存") { _, _ ->
-                val url = editText.text?.toString()?.trim().orEmpty()
-                if (url.isNotEmpty()) importFromUrl(url)
-            }
-            .setNegativeButton("取消", null)
-            .setOnDismissListener { enterImmersiveFullscreen() }
-            .show()
-    }
-
-    private fun showUserAgentDialog() {
-        activeDialog?.dismiss()
-        val editText = EditText(this).apply {
-            setText(repository.getUserAgent())
-            hint = LiveRepository.DEFAULT_USER_AGENT
-            setSingleLine(true)
-        }
-        activeDialog = AlertDialog.Builder(this)
-            .setTitle("自定义播放器 User-Agent")
-            .setView(editText)
-            .setPositiveButton("保存") { _, _ ->
-                val ua = editText.text?.toString()?.trim().orEmpty()
-                repository.saveUserAgent(ua.ifEmpty { LiveRepository.DEFAULT_USER_AGENT })
-                Toast.makeText(this, "User-Agent 已更新", Toast.LENGTH_SHORT).show()
-                currentChannel?.let { playChannel(it, currentLineIndex, showOverlay = true) }
-            }
-            .setNeutralButton("恢复默认") { _, _ ->
-                repository.saveUserAgent(LiveRepository.DEFAULT_USER_AGENT)
-                Toast.makeText(this, "已恢复默认 User-Agent", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("取消", null)
-            .setOnDismissListener { enterImmersiveFullscreen() }
-            .show()
-    }
-
-    private fun refreshRemoteSource() {
-        val url = repository.getSubscriptionUrl()
-        if (url.isBlank()) {
-            Toast.makeText(this, "尚未配置远程订阅地址，请先导入订阅链接", Toast.LENGTH_SHORT).show()
-            return
-        }
-        importFromUrl(url)
-    }
-
-    private fun importFromUrl(url: String) {
-        showCenterHint("正在拉取直播源...", autoHide = false)
-        uiScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                HttpClientFactory.fetchText(url, repository.getUserAgent())
-            }
-            result.onSuccess { content ->
-                importFromRawText(content, "远程订阅", subscriptionUrl = url)
-            }.onFailure { err ->
-                hideCenterHint()
-                Toast.makeText(this@MainActivity, "拉取失败（已保留旧源）：${err.message}", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
     private fun importFromLocalUri(uri: Uri) {
-        showCenterHint("正在读取本地直播源文件...", autoHide = false)
+        showCenterHint("正在读取本地直播源...", autoHide = false)
         uiScope.launch {
             val text = withContext(Dispatchers.IO) {
                 runCatching {
@@ -871,7 +804,7 @@ class MainActivity : Activity() {
                 }.getOrNull()
             }
             if (!text.isNullOrBlank()) {
-                importFromRawText(text, "本地文件", subscriptionUrl = null)
+                importFromRawText(text)
             } else {
                 hideCenterHint()
                 Toast.makeText(this@MainActivity, "无法读取该文件或文件内容为空", Toast.LENGTH_LONG).show()
@@ -879,14 +812,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun importFromRawText(rawText: String, sourceLabel: String, subscriptionUrl: String?) {
+    private fun importFromRawText(rawText: String) {
         val parsed = SourceParser.parse(rawText)
         if (parsed.isEmpty()) {
             hideCenterHint()
             Toast.makeText(this, "未解析到有效频道，已保留原有列表", Toast.LENGTH_LONG).show()
             return
         }
-        repository.replaceChannelsPreservingFavorites(parsed, sourceLabel, subscriptionUrl)
+        repository.replaceChannelsPreservingFavorites(parsed, "本地文件", subscriptionUrl = null)
         rebuildCatalog()
         hideCenterHint()
         Toast.makeText(this, "导入成功：共 ${parsed.size} 个频道", Toast.LENGTH_SHORT).show()
@@ -900,7 +833,6 @@ class MainActivity : Activity() {
     private fun handleIncomingIntent(intent: Intent) {
         val dataUri: Uri = intent.data ?: return
         if (dataUri.scheme == "http" || dataUri.scheme == "https") {
-            importFromUrl(dataUri.toString())
             return
         }
         importFromLocalUri(dataUri)
