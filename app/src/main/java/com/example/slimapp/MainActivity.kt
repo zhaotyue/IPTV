@@ -92,6 +92,7 @@ class MainActivity : Activity() {
     private lateinit var channelAdapter: ChannelAdapter
 
     private var lastBackPressTime: Long = 0L
+    private var isStarted: Boolean = false
     private var isNetworkAvailable: Boolean = true
     private var pendingReconnectOnNetwork: Boolean = false
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
@@ -141,6 +142,7 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        isStarted = true
         enterImmersiveFullscreen()
         val ch = currentChannel
         if (ch != null && isNetworkAvailable) {
@@ -153,6 +155,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        isStarted = false
         setKeepScreenOn(false)
         mainHandler.removeCallbacks(statusTickerRunnable)
         playerManager.stopAndRelease()
@@ -586,8 +589,12 @@ class MainActivity : Activity() {
     private fun loadInitialChannels() {
         val channels = repository.getAllChannels()
         if (channels.isEmpty()) {
+            if (!repository.isBuiltinInitialized()) {
+                loadBuiltinSource(isAutoInit = true)
+                return
+            }
             showDrawer()
-            showCenterHint("暂无直播源，请点击“本地源”选择本地 .txt 文件", autoHide = false)
+            showCenterHint("暂无直播源，请点击“本地源”导入或从设置中恢复内置源", autoHide = false)
             return
         }
         rebuildCatalog()
@@ -595,6 +602,61 @@ class MainActivity : Activity() {
         val target = channels.firstOrNull { it.id == lastId } ?: channels.first()
         syncDrawerSelectionToChannel(target)
         playChannel(target, 0, showOverlay = true)
+    }
+
+    private fun loadBuiltinSource(isAutoInit: Boolean) {
+        if (!isAutoInit) {
+            showCenterHint("正在恢复内置直播源...", autoHide = false)
+        }
+        uiScope.launch {
+            val rawText = withContext(Dispatchers.IO) {
+                runCatching {
+                    assets.open("default_source.txt").bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }.getOrNull()
+            }
+            val parsed = if (!rawText.isNullOrBlank()) {
+                withContext(Dispatchers.Default) { SourceParser.parse(rawText) }
+            } else {
+                emptyList()
+            }
+            if (isDestroyed || isFinishing) return@launch
+
+            if (parsed.isEmpty()) {
+                hideCenterHint()
+                if (!isAutoInit) {
+                    Toast.makeText(this@MainActivity, "内置直播源为空或未配置，请选择本地源", Toast.LENGTH_LONG).show()
+                }
+                if (repository.getAllChannels().isEmpty()) {
+                    showDrawer()
+                    showCenterHint("暂无直播源，请点击“本地源”选择本地 .txt 文件", autoHide = false)
+                }
+                return@launch
+            }
+
+            withContext(Dispatchers.IO) {
+                repository.replaceChannelsPreservingFavorites(parsed, "内置源", subscriptionUrl = null)
+                repository.markBuiltinInitialized()
+            }
+            if (isDestroyed || isFinishing) return@launch
+
+            rebuildCatalog()
+            hideCenterHint()
+            if (!isAutoInit) {
+                Toast.makeText(this@MainActivity, "已恢复内置直播源：共 ${parsed.size} 个频道", Toast.LENGTH_SHORT).show()
+            }
+
+            val all = repository.getAllChannels()
+            val lastId = repository.getLastChannelId()
+            val target = all.firstOrNull { it.id == lastId } ?: all.firstOrNull()
+            if (target != null) {
+                syncDrawerSelectionToChannel(target)
+                currentChannel = target
+                currentLineIndex = 0
+                if (isStarted) {
+                    playChannel(target, 0, showOverlay = true)
+                }
+            }
+        }
     }
 
     private fun rebuildCatalog() {
@@ -894,6 +956,7 @@ class MainActivity : Activity() {
             "回看上一台",
             "解码模式（当前：${getDecodeModeLabel()}）",
             "选择手机本地直播源（.txt）",
+            "恢复内置源",
             "切换画面比例（当前：${getAspectRatioLabel()}）",
             "清空本地直播源"
         )
@@ -904,13 +967,16 @@ class MainActivity : Activity() {
                     0 -> switchToPreviousChannel()
                     1 -> toggleDecodeMode()
                     2 -> openLocalSourcePicker()
-                    3 -> cycleAspectRatio()
-                    4 -> {
+                    3 -> loadBuiltinSource(isAutoInit = false)
+                    4 -> cycleAspectRatio()
+                    5 -> {
                         repository.clearAllSources()
+                        repository.markBuiltinInitialized()
                         playerManager.stopAndRelease()
                         currentChannel = null
                         rebuildCatalog()
-                        showCenterHint("已清空本地直播源", autoHide = true)
+                        showDrawer()
+                        showCenterHint("已清空本地直播源，可在设置中恢复内置源", autoHide = true)
                     }
                 }
             }
@@ -958,6 +1024,7 @@ class MainActivity : Activity() {
             return
         }
         repository.replaceChannelsPreservingFavorites(parsed, "本地文件", subscriptionUrl = null)
+        repository.markBuiltinInitialized()
         rebuildCatalog()
         hideCenterHint()
         Toast.makeText(this, "导入成功：共 ${parsed.size} 个频道", Toast.LENGTH_SHORT).show()

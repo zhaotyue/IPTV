@@ -26,6 +26,7 @@ class LiveRepository(context: Context) {
         private const val KEY_USER_AGENT = "user_agent"
         private const val KEY_SUB_URL = "subscription_url"
         private const val KEY_SOURCE_LABEL = "source_label"
+        private const val KEY_BUILTIN_INITIALIZED = "builtin_initialized"
     }
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -186,6 +187,12 @@ class LiveRepository(context: Context) {
         .ifBlank { DEFAULT_USER_AGENT }
 
     fun getSubscriptionUrl(): String = prefs.getString(KEY_SUB_URL, "").orEmpty()
+
+    fun isBuiltinInitialized(): Boolean = prefs.getBoolean(KEY_BUILTIN_INITIALIZED, false)
+
+    fun markBuiltinInitialized() {
+        prefs.edit().putBoolean(KEY_BUILTIN_INITIALIZED, true).apply()
+    }
 
     private class LiveDbHelper(context: Context) : SQLiteOpenHelper(
         context,
