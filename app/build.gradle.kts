@@ -49,12 +49,17 @@ android {
         resValue("string", "app_name", appNameOverride)
     }
 
+    val rootDebugKeystore = file("${rootDir}/debug.keystore")
+    val hasRootDebugKeystore = rootDebugKeystore.exists()
+
     signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        if (hasRootDebugKeystore) {
+            create("debugConfig") {
+                storeFile = rootDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
         create("releaseConfig") {
             if (hasReleaseKey) {
@@ -82,9 +87,13 @@ android {
                     !hasKeystoreFile -> "未检测到 release-keystore.jks"
                     else -> "未检测到 keystore.properties"
                 }
-                val fallbackDebug = signingConfigs.findByName("debugConfig") ?: signingConfigs.maybeCreate("debug")
+                val fallbackDebug = if (hasRootDebugKeystore) {
+                    signingConfigs.getByName("debugConfig")
+                } else {
+                    signingConfigs.findByName("debug") ?: signingConfigs.maybeCreate("debug")
+                }
                 if (fallbackDebug.storeFile == null) {
-                    logger.warn("[SlimApp] $reason，且当前 debugConfig signingConfig 未配置 storeFile，release 签名回退可能不完整。")
+                    logger.warn("[SlimApp] $reason，且当前 debug signingConfig 未配置 storeFile，release 签名回退可能不完整。")
                 } else {
                     logger.warn("[SlimApp] $reason，release 构建将回退使用 debug 签名（非正式发布签名，发布前请配置正式签名）。")
                 }
@@ -92,7 +101,9 @@ android {
             }
         }
         debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
+            if (hasRootDebugKeystore) {
+                signingConfig = signingConfigs.getByName("debugConfig")
+            }
             isMinifyEnabled = false
             isShrinkResources = false
         }
