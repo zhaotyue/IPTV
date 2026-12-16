@@ -14,6 +14,24 @@ fun sanitizeAppName(raw: String?): String {
     return cleaned.ifEmpty { "SlimApp" }
 }
 
+fun escapeResString(value: String): String {
+    val escaped = StringBuilder(value.length)
+    value.forEachIndexed { index, ch ->
+        when (ch) {
+            '\\' -> escaped.append("\\\\")
+            '&' -> escaped.append("&amp;")
+            '<' -> escaped.append("&lt;")
+            '>' -> escaped.append("&gt;")
+            '\'' -> escaped.append("\\'")
+            '"' -> escaped.append("\\\"")
+            '@' -> escaped.append(if (index == 0) "\\@" else "@")
+            '?' -> escaped.append(if (index == 0) "\\?" else "?")
+            else -> escaped.append(ch)
+        }
+    }
+    return escaped.toString()
+}
+
 fun normalizeAbiMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
     "both" -> "both"
     "armeabi-v7a" -> "armeabi-v7a"
@@ -31,12 +49,12 @@ val hasKeystoreProps = keystorePropsFile.exists()
 val hasReleaseKey = hasKeystoreFile && hasKeystoreProps
 val keystoreProps = Properties().apply {
     if (hasKeystoreProps) {
-        load(keystorePropsFile.inputStream())
+        keystorePropsFile.inputStream().use { load(it) }
     }
 }
 
 android {
-    namespace = appIdOverride
+    namespace = "com.example.slimapp"
     compileSdk = 35
 
     defaultConfig {
@@ -46,7 +64,7 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        resValue("string", "app_name", appNameOverride)
+        resValue("string", "app_name", escapeResString(appNameOverride))
     }
 
     val rootDebugKeystore = file("${rootDir}/debug.keystore")
@@ -140,6 +158,7 @@ android {
                 "META-INF/LGPL2.1",
                 "META-INF/*.version",
                 "META-INF/proguard/*",
+                "**.kotlin_metadata",
                 "DebugProbesKt.bin"
             )
         }
@@ -149,6 +168,34 @@ android {
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
+// 本地构建兜底：若尚未生成 mipmap-*/ic_app_icon.*，自动同步仓库根目录启动图标以便直接编译运行
+tasks.matching { it.name == "preBuild" }.configureEach {
+    doFirst {
+        val resDir = file("src/main/res")
+        val hasMipmapIcon = resDir.listFiles()
+            ?.any { dir ->
+                dir.isDirectory && dir.name.startsWith("mipmap-") &&
+                    (dir.listFiles()?.any { it.name.startsWith("ic_app_icon.") } == true)
+            } == true
+
+        if (!hasMipmapIcon) {
+            val candidates = listOf(
+                "ic_launcher.png", "ic_launcher.webp", "ic_launcher.jpg", "ic_launcher.jpeg",
+                "ic_app_icon.png", "ic_app_icon.webp", "ic_app_icon.jpg", "ic_app_icon.jpeg",
+                "app_icon.png", "app_icon.webp", "app_icon.jpg", "app_icon.jpeg"
+            )
+            val rootIcon = candidates.map { rootProject.file(it) }.firstOrNull { it.isFile }
+            if (rootIcon != null) {
+                val ext = rootIcon.extension.lowercase().let { if (it == "jpeg") "jpg" else it }
+                val targetDir = file("src/main/res/mipmap-xxxhdpi")
+                targetDir.mkdirs()
+                rootIcon.copyTo(targetDir.resolve("ic_app_icon.$ext"), overwrite = true)
+                logger.lifecycle("[SlimApp] 已将根目录图标 ${rootIcon.name} 同步至 mipmap-xxxhdpi/ic_app_icon.$ext")
+            }
+        }
     }
 }
 
