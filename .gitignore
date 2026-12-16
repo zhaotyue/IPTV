@@ -1,0 +1,15 @@
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+*.apk
+*.aab
+*.ap_
+debug.keystore
+release-keystore.jks
+keystore.properties
+app/src/main/res/mipmap-*/ic_app_icon.*
+.DS_Store
+Thumbs.db

@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "SlimApkBuilder"
+rootProject.name = "IPTV"
 include(":app")
